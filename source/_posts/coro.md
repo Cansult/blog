@@ -21,12 +21,11 @@ date: 2026-11-18 19:16:15
 
 (当然按这个说法 `std::thread` 本身也不是并发的, 是 CPU 核对线程的执行可能是并发的)
 
-- 按 **控制转移机制** 区分, 分为对称协程和非对称协程
-- 按 是否能够在**嵌套调用内部**暂停执行 区分, 分为有栈协程和无栈协程
-
 # 协程之前
 
 ## 可维护性
+
+#### 例 1
 
 异步读: 
 
@@ -68,6 +67,98 @@ task<void> read_data() {
 
 当然从理论上讲协程也是通过回调实现的, 所以两者的表达能力是相同的
 
+### 例 2
+
+```cpp
+// callback
+class session
+{
+public:
+    session(boost::asio::io_service& io_service) :
+          socket_(io_service) // 从 io_service 构造一个 TCP socket
+    {}
+
+    tcp::socket& socket(){
+        return socket_;
+    }
+
+    void start(){
+        // 发起异步读；handle_read() 是回调函数
+        socket_.async_read_some(boost::asio::buffer(data_,max_length),
+            boost::bind(&session::handle_read,this,
+                boost::asio::placeholders::error,
+                boost::asio::placeholders::bytes_transferred));
+    }
+
+private:
+    void handle_read(const boost::system::error_code& error,
+                     size_t bytes_transferred){
+        if (!error)
+            // 发起异步写；handle_write() 是回调函数
+            boost::asio::async_write(socket_,
+                boost::asio::buffer(data_,bytes_transferred),
+                boost::bind(&session::handle_write,this,
+                    boost::asio::placeholders::error));
+        else
+            delete this;
+    }
+
+    void handle_write(const boost::system::error_code& error){
+        if (!error)
+            // 发起异步读；handle_read() 是回调函数
+            socket_.async_read_some(boost::asio::buffer(data_,max_length),
+                boost::bind(&session::handle_read,this,
+                    boost::asio::placeholders::error,
+                    boost::asio::placeholders::bytes_transferred));
+        else
+            delete this;
+    }
+
+    boost::asio::ip::tcp::socket socket_;
+    enum { max_length=1024 };
+    char data_[max_length];
+};
+```
+
+```cpp
+// coroutine
+void session(boost::asio::io_service& io_service){
+    // 从 io_service 构造 TCP socket
+    boost::asio::ip::tcp::socket socket(io_service);
+
+    try{
+        for(;;){
+            // 局部数据缓冲区
+            char data[max_length];
+
+            boost::system::error_code ec;
+
+            // 从 socket 异步读取数据
+            // 执行上下文将被挂起，直到从 socket 读到一些字节
+            std::size_t length=socket.async_read_some(
+                    boost::asio::buffer(data),
+                    boost::asio::yield[ec]);
+            if (ec==boost::asio::error::eof)
+                break; // 对端干净地关闭了连接
+            else if(ec)
+                throw boost::system::system_error(ec); // 其他错误
+
+            // 异步写入一些字节
+            boost::asio::async_write(
+                    socket,
+                    boost::asio::buffer(data,length),
+                    boost::asio::yield[ec]);
+            if (ec==boost::asio::error::eof)
+                break; // 对端干净地关闭了连接
+            else if(ec)
+                throw boost::system::system_error(ec); // 其他错误
+        }
+    } catch(std::exception const& e){
+        std::cerr<<"Exception: "<<e.what()<<"\n";
+    }
+}
+```
+
 ## 性能
 
 ### 线程
@@ -83,7 +174,14 @@ task<void> read_data() {
 
 # 分类
 
+- 按 **控制转移机制** 区分, 分为对称协程和非对称协程
+- 按 是否能够在**嵌套调用内部**暂停执行 区分, 分为有栈协程和无栈协程
+
+> 对称协程通常出现在并发编程的语境中，用于表示独立的执行单元。而产生值序列的实现通常使用非对称协程
+
 ## 无栈协程 (状态机)
+
+> 只有顶层例程可以被挂起；由该顶层例程调用的任何例程自身都不能挂起
 
 提供三个操作:
 
@@ -131,15 +229,23 @@ struct FooFrame {
 
 ## 有栈协程
 
-和线程类似, 保存着当前的调用栈 (不管是协程的, 还是协程调用的非协程函数的), 协程暂停时还需要保存寄存器之类的 (更可能需要编译器开洞或者手写汇编)
+和线程类似, 保存着当前的调用栈 (不管是协程的, 还是协程调用的非协程函数的), 协程暂停时还需要保存寄存器之类的 (更可能需要编译器开洞或者手写汇编), 所以
+
+> 可以在嵌套的栈帧内部被挂起
 
 ## 对称协程
 
 可以将控制权交给任意协程
 
+但是说到底如果不想调用者泄露的话, 是不是最终总要回到调用者呢
+
 ## 非对称协程
 
 只能将控制权交给调用者
+
+表达能力和对称协程应该是等价的, 比如考虑增加一个 scheduler 作为 "第一推动"
+
+所以可能不是更本质的区别?
 
 # 常见实现
 
@@ -151,10 +257,9 @@ struct FooFrame {
 
 之所以是一般来说, 是因为 C++ 是自由的
 
-C++ 经常为了解决一个问题, 通过一个特性, 后来因为太自由功能太强大, 这个特性实际用来做的事和原先的问题没什么关系了; 我看协程有这个潜力
+C++ 经常为了解决一个问题, 通过一个特性, 后来因为太自由功能太强大, 这个特性实际用来做的事和原先的问题没什么关系了; 我看协程有这个潜力, 或者说 cpp20 协程本来就是学术上协程的超集
 
 > 在 C++ 看来, 协程就是函数体包含 `co_await`, `co_yield`, `co_return` 关键字之一的函数
-> C++ coroutine 是无栈且对称转移的
 
 似乎标准没规定, 但是对于常见的实现, 我们可以认为跨挂起点的局部变量一开始就是分配在协程帧上的, 在协程函数中对他们的操作也是在帧上操作的 (而不是平时在栈上, 挂起后复制到帧里)
 
@@ -752,7 +857,7 @@ int main() {
 
 真是一场酣畅淋漓的赤石啊, 控制权到处乱飞 资源管理心惊肉跳给人一种 goto 领域大神的感觉
 
-{% note warning 栈溢出 %}
+{% note warning 栈溢出问题 %}
 
 我们可以注意到, 在上面的实现中, `await foo()` 执行完成开始销毁的时候, 控制权在 `foo` 和 `bar` 之间来回横跳
 
@@ -1148,6 +1253,14 @@ TODO
 
 TODO
 
+## cpp26
+
+`std::execution`
+
+听说比裸 coroutine 好用点
+
+TODO
+
 ## python
 
 无栈, 非对称转移
@@ -1200,7 +1313,13 @@ python 还能 await 一个 future, 类似 `future.get` 的异步版本
 
 ### loop
 
-TODO
+`asyncio.run` 在当前线程启动一个 eventloop
+
+python 协程在 await "最终 (比如 `A await B`, `B await asyncio.sleep(1)`, 这里的 `asyncio.sleep` 没有 `ready` 时, 对用户来说就是最终 awaitable 了)" awaitable 时, 把自己注册进 eventloop
+
+eventloop 会不断执行注册给自己的任务, 包含定时器的、注册给 epoll 之类的、普通 fifo 队列的
+
+类似于不断取出任务 handle 然后调用 handle.resume
 
 ## bthread
 
@@ -1208,11 +1327,11 @@ TODO
 
 虽然日常说法都把 bthread 当做协程
 
-但是 bthread [第一个 faq](https://brpc.apache.org/docs/bthread/bthread/#qbthread%E6%98%AF%E5%8D%8F%E7%A8%8Bcoroutine%E5%90%97) 就说他不是协程
+但是 bthread [第一个 faq](https://brpc.apache.org/docs/bthread/bthread/#qbthread%E6%98%AF%E5%8D%8F%E7%A8%8Bcoroutine%E5%90%97) 就说他不是协程, 而一定要称为线程库
 
 为什么?
 
-- bthread 定义的协程似乎是每个线程上有一个任务队列, 一个任务分配到一个线程就只能在这个线程执行了, 这个线程可以切换在这个线程上的任务? 可能是定义年代问题吧, 不然 cpp 的 coroutine 恐怕都不算协程了
+- bthread 定义的协程似乎是每个线程上有一个任务队列, 一个任务分配到一个线程就只能在这个线程执行了, 这个线程可以切换在这个线程上的任务? (按这个定义 cpp20 的协程似乎该被开除协程籍了)
 - bthread 有调度器? 但是似乎日常也把 goroutine 看做协程?
 
 注意其中所谓的 "一个bthread被卡住不会影响其他bthread" 只能说不会卡死所有 bthread, 执行效率依然下降了 (少了一个 worker)
@@ -1238,6 +1357,11 @@ bthread 的函数调用栈类似于多线程时不同线程的栈, 挂起时的�
 ### fiber
 
 有栈, 对称转移
+
+主要就是在 `xcontext_t` 的基础上做了一些包装:
+
+- 栈的分配和销毁
+- 一些边界操作, 比如首次调用的处理、异常处理之类的
 
 ```cpp
 // main()
@@ -1381,7 +1505,6 @@ output:
 
 ### callcc & continuation
 
-
 ```cpp
 namespace ctx=boost::context;
 int a;
@@ -1398,7 +1521,7 @@ ctx::continuation source=ctx::callcc(
         return std::move(sink);
     });
 for (int j=0;j<10;++j) {
-    std::cout << a << " ";
+    std::cout << a << " "; // fiber 的这个位置是先 resum 再输出 a 的
     source=source.resume();
 }
 
@@ -1408,13 +1531,298 @@ output:
 */
 ```
 
+和 fiber 有什么区别? 可能类似于创建 fiber 后立刻 resume?
+
+### fcontext\_t
+
+提供三个操作: 
+
+- `make_fcontext(sp, size, fn)`: 创建, 不执行
+- `jump_fcontext(to, data)`: 挂起当前, 恢复 `to`, 把 `data` 传递给 `to`
+- `ontop_fcontext(to, data, fn)`: 挂起当前, 在 `to` 的栈上执行 `fn` 后回复 `to`
+
+主要详细讲下 `jump_fcontext`:
+
+```c
+typedef void* fcontext_t;
+
+struct transfer_t {
+    fcontext_t fctx; // 返回时存在 rax: caller 的 context 指针
+    void*      data; // 返回是存在 rdx: callee 的返回值指针
+};
+
+/*
+由于不是传统的返回
+// A()
+transfer_t t = jump_fcontext(B, &x);
+
+...
+
+// B() 运行后执行
+jump_fcontext(A, &y);
+
+// A 恢复, 得到的 t 中
+t.fctx : B() 的 context 指针, B
+t.data : B() 传入的 data 指针, &y
+*/
+
+transfer_t jump_fcontext(fcontext_t const to, void* data);
+```
+
+```gas
+/****************************************************************************************
+ *                                                                                      *
+ *  ----------------------------------------------------------------------------------  *
+ *  |    0    |    1    |    2    |    3    |    4     |    5    |    6    |    7    |  *
+ *  ----------------------------------------------------------------------------------  *
+ *  |   0x0   |   0x4   |   0x8   |   0xc   |   0x10   |   0x14  |   0x18  |   0x1c  |  *
+ *  ----------------------------------------------------------------------------------  *
+ *  | fc_mxcsr|fc_x87_cw|       guard       |         R12        |        R13        |  *
+ *  ----------------------------------------------------------------------------------  *
+ *  ----------------------------------------------------------------------------------  *
+ *  |    8    |    9    |   10    |   11    |    12    |    13   |    14   |    15   |  *
+ *  ----------------------------------------------------------------------------------  *
+ *  |   0x20  |   0x24  |   0x28  |  0x2c   |   0x30   |   0x34  |   0x38  |   0x3c  |  *
+ *  ----------------------------------------------------------------------------------  *
+ *  |        R14        |        R15        |         RBX        |        RBP        |  *
+ *  ----------------------------------------------------------------------------------  *
+ *  ----------------------------------------------------------------------------------  *
+ *  |   16    |   17    |   18    |   19    |    20    |    21   |    22   |    23   |  *
+ *  ----------------------------------------------------------------------------------  *
+ *  |   0x40  |   0x44  |                                                            |  *
+ *  ----------------------------------------------------------------------------------  *
+ *  |        RIP        |                                                            |  *
+ *  ----------------------------------------------------------------------------------  *
+ *                                                                                      *
+ ****************************************************************************************/
+```
+
+#### 上下文保存
+
+和 bthread 类似, 栈挂起时寄存器保存在这个栈的栈顶
+
+```asm
+leaq -0x40(%rsp), %rsp ; 移动栈顶, 腾出空间
+
+; 两条指令分别保留两套浮点运算的控制寄存器, 负责异常、精度、舍入之类的
+stmxcsr (%rsp) ; SIMD 浮点运算控制寄存器
+fnstcw  0x4(%rsp) ; x87 浮点运算控制寄存器
+
+; 金丝雀, 提示栈溢出
+movq  %fs:0x28, %rcx    ; read stack guard from TLS record 
+movq  %rcx, 0x8(%rsp)   ; save stack guard 
+
+; x86 规定的 caller saved 寄存器
+movq %r12, 0x10(%rsp)
+movq %r13, 0x18(%rsp)
+movq %r14, 0x20(%rsp)
+movq %r15, 0x28(%rsp)
+movq %rbx, 0x30(%rsp)
+movq %rbp, 0x38(%rsp)
+
+; 还有一些 shadow stack pointer 的处理
+; ...
+```
+
+{% note info %}
+
+回忆一下, 寄存器分为: 
+
+- caller-saved: 被调可以自由修改, 因此需要主调主动保存
+- callee-saved: 被调可以修改, 但是需要在返回前恢复, 调用者不需要额外保存就能使用
+
+主要是为了提高效率: 
+
+- 避免一次函数调用就保存所有寄存器
+- 类似一种写时复制的感觉
+
+{% endnote %}
+
+#### jmp
+
+虽然很难说有传统意义的主调被调, 我们把发起这次 `jump_fcontext` 的协程叫做主调, 传入的 `to` 叫被调
+
+执行完这次 jmp 后, 我们应该在被调调用的上一个、导致执行权切换到主调的 `jump_fcontext` 的结尾
+
+1. 切换栈指针 rsp
+
+```asm
+; store RSP (pointing to context-data) in RAX
+movq  %rsp, %rax ; 现在 rax 有主调的上下文地址
+
+; restore RSP (pointing to context-data) from RDI
+; 注意 jump_fcontext(to, data): to 是第一个参数, 在 rdi
+movq  %rdi, %rsp ; 现在栈指针已经被切换为被调的栈顶
+```
+
+2. 恢复寄存器
+
+(略)
+
+3. jmp
+
+```asm
+movq  0x40(%rsp), %r8  ; 先暂时把栈指针放在 r8 里, 后面有一些操作还要用到 rsp, 就当 r8 是个中间变量
+
+; ...
+
+; 注意这时我们将要执行被调的 jump_fcontext 结束, 对于返回值 t:
+; t.fctx 来自 rax(x86 规定的返回值寄存器) (被调调用的 jump_fcontext 的 to, 也就是我们的主调, 在步骤 1 存在了 rax 里)
+; t.data 来自 rdx(x86 规定的 返回值是结构体时第二个成员的寄存器) (被调调用的 jump_fcontext 返回的 data, 也就是我们主调传入的 data)
+; 主调调用 jump_fcontext(to, data) 中要传给 to 的 data 是第二个参数, 在 rsi
+movq %rsi, %rdx ; 
+
+; 有个例外, 首次启动时会调用 void entry(transfer_t), 这时一个普通 C++ 函数, 传入参数的 fctx 就是第一个参数 rdi; 所以为了兼顾首次启动的情况, 还要复制一份到 rdi
+movq  %rax, %rdi
+
+; indirect jump to context
+jmp  *%r8
+```
+
 ## Boost.Coroutine
 
-有栈, 
+有栈, 对称转移
+
+但是提供了单独的非对称转移版本
+
+> 在计算机科学中，例程（routine）被定义为一个操作序列。例程的执行构成一种父子关系，并且子例程总是在父例程之前终止
+
+(按这个定义 cpp20 的协程似乎也该被开除协程籍了)
+
+### 非对称
+
+```cpp
+boost::coroutines::asymmetric_coroutine<int>::pull_type source(
+    [&](boost::coroutines::asymmetric_coroutine<int>::push_type& sink){ // sink 依旧是当前执行流的一个 handle, 由库负责传入; push_type 是库通过 pull_type 生成的
+        int first=1,second=1;
+        sink(first); // 类似于 co_yield first
+        sink(second);
+        for(int i=0;i<8;++i){
+            int third=first+second;
+            first=second;
+            second=third;
+            sink(third);
+        }
+    });
+
+for(auto i:source)
+    std::cout << i <<  " ";
+
+/*
+或者显式的
+while(source){
+    std::cout << ret=source.get() << " "; // 访问数据值
+    source();             // 切换到协程函数
+}
+*/
+
+/*
+output:
+1 1 2 3 5 8 13 21 34 55
+*/
+```
+
+还可以给协程传数据
+
+```cpp
+boost::coroutines::asymmetric_coroutine<int>::push_type sink( // 构造函数不会进入协程函数
+    [&](boost::coroutines::asymmetric_coroutine<int>::pull_type& source){
+        for (int i:source) {
+            std::cout << i <<  " ";
+        }
+    });
+
+std::vector<int> v{1,1,2,3,5,8,13,21,34,55};
+for( int i:v){
+    sink(i); // 把 {i} 推给协程函数
+}
+```
+
+### 对称
+
+```cpp
+std::vector<int> merge(const std::vector<int>& a,const std::vector<int>& b)
+{
+    std::vector<int> c;
+    std::size_t idx_a=0,idx_b=0;
+    boost::coroutines::symmetric_coroutine<void>::call_type* other_a=0,* other_b=0;
+
+    boost::coroutines::symmetric_coroutine<void>::call_type coro_a(
+        [&](boost::coroutines::symmetric_coroutine<void>::yield_type& yield) { // yield_type 由框架生成
+            while(idx_a<a.size())
+            {
+                if(b[idx_b]<a[idx_a])    // 测试数组 b 中的元素是否小于数组 a 中的元素
+                    yield(*other_b);     // 让出控制权给协程 coro_b
+                c.push_back(a[idx_a++]); // 把元素加入最终数组
+            }
+            // 加入数组 b 的剩余元素
+            while ( idx_b < b.size())
+                c.push_back( b[idx_b++]);
+        });
+
+    boost::coroutines::symmetric_coroutine<void>::call_type coro_b(
+        [&](boost::coroutines::symmetric_coroutine<void>::yield_type& yield) {
+            while(idx_b<b.size())
+            {
+                if (a[idx_a]<b[idx_b])   // 测试数组 a 中的元素是否小于数组 b 中的元素
+                    yield(*other_a);     // 让出控制权给协程 coro_a
+                c.push_back(b[idx_b++]); // 把元素加入最终数组
+            }
+            // 加入数组 a 的剩余元素
+            while ( idx_a < a.size())
+                c.push_back( a[idx_a++]);
+        });
+
+    other_a = & coro_a;
+    other_b = & coro_b;
+
+    coro_a(); // 进入 coro_a 的协程函数
+
+    return c;
+}
+
+std::vector< int > a = {1,5,6,10};
+std::vector< int > b = {2,4,7,8,9,13};
+std::vector< int > c = merge(a,b);
+print(a);
+print(b);
+print(c);
+
+/*
+output:
+a : 1 5 6 10
+b : 2 4 7 8 9 13
+c : 1 2 4 5 6 7 8 9 10 13
+*/
+```
+
+传参数: 
+
+```cpp
+boost::coroutines::symmetric_coroutine<int>::call_type coro( // 构造函数不会进入协程函数
+    [&](boost::coroutines::symmetric_coroutine<int>::yield_type& yield){
+        for (;;) {
+            std::cout << yield.get() << " ";
+            yield(); // 跳回起始上下文
+        }
+    });
+
+coro(1); // 把 {1} 传送给协程函数
+coro(2); // 把 {2} 传送给协程函数
+coro(3); // 把 {3} 传送给协程函数
+coro(4); // 把 {4} 传送给协程函数
+coro(5); // 把 {5} 传送给协程函数
+```
 
 ## Boost.Coroutine2
 
 有栈, 非对称转移
+
+对用户来说非对称部分似乎和 Boost.Coroutine 差不多
+
+- `pull_type::get` 的返回方式改成了尝试移动而非拷贝; 因此在 Coroutine2 不应该在不启动协程的情况下连续调用协程的 get (use after move)
+- 用 `context::fiber` 实现协程, 不像 Boost.Coroutine 一样直接用底层的 fcontext
+- 还有一些边边角角的区别
 
 ## goroutine
 
@@ -1432,7 +1840,7 @@ M 阻塞时可以解绑其上的 P, 绑定到空闲的其他 M 上, 避免阻塞
 
 这样可以利用原先的阻塞 api, 很简单, 很爽
 
-(也有非阻塞的操作比如等 channel 之类的可以主动让出 P)
+(当然也有非阻塞的操作比如等 channel 之类的可以主动让出 P)
 
 需要额外开销, 但是感觉对于有 runtime 的语言来说, 应该就是最优解了
 
@@ -1440,3 +1848,4 @@ M 阻塞时可以解绑其上的 P, 绑定到空闲的其他 M 上, 避免阻塞
 
 无栈, 非对称转移
 
+TODO

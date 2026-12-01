@@ -115,6 +115,14 @@ def train_bpe(string: str, num_merges: int) -> BPETokenizerParams:  # @inspect s
 
 ## 位置编码
 
+### RoPE
+
+TODO
+
+### NoPE
+
+K3 好像用的这个, 看起来挺有趣的
+
 ## Attention
 
 ### flash attention
@@ -372,6 +380,206 @@ Conventions:
 
 ## 常见实现
 
+### 前端
+
+http server、tokenizer 好像没什么好说的
+
+### 调度
+
+#### PD 分离
+
+如果有多个实例, 且配置了分离, request 进入 scheduler 之前会由 router 分配给一对 PD 实例完成这个请求
+
+```text
+                    +------------------+
+        Request     |                  |
+Client ------------>|  Router / Proxy  |
+                    |                  |
+                    +------------------+
+                         |        |
+          Prefill request|        |Decode request
+                         v        |
+              +----------------+  |
+              | P Instance     |  |
+              |                |  |
+              | - Scheduler    |  |
+              | - Prefill      |  |
+              | - Local KV Pool|  |
+              +----------------+  |
+                         |        |
+                KV Cache |        |
+              + metadata |        |
+                         v        v
+              +--------------------+
+              | D Instance         |
+              |                    |
+              | - Scheduler        |
+              | - Local KV Pool    |
+              | - Decode           |
+              +--------------------+
+                         |
+                         | Output stream
+                         v
+                       Client
+```
+
+#### scheduler
+
+{% note info %}
+
+- batch
+    - FFN: decode 时挨个计算 $x_iW$ 效率太低了 (重复加载大矩阵); 一个 batch 内的 ffn 可以改为 $\begin{bmatrix}x_1\\ x_2\\ x_3\\ x_4 \end{bmatrix}W$
+    - 并行度: 单个 decode 计算可能喂不满全部 SM
+    - kernel launch: 减少 cpu 和 gpu 交互开销
+
+{% endnote %}
+
+
+- vllm: scheduler 每步固定 token 预算, 每步先填 RUNNING 再填 WAITING, 填不下了就扔给 runner 执行
+    - 不区分 prefill 和 decode
+    - 其实似乎在 v0 版本是区分 prefill batch 和 decode batch 的, 优先填完 prefill 不管还能不能填 decode 就直接返回了
+
+```text
+              New request
+                   |
+                   v
+              +---------+
+              | WAITING |
+              +---------+
+                   |
+                   | admitted / KV blocks available
+                   v
+              +---------+
+  +---------->| RUNNING |----------+
+  |           +---------+          |
+  |                |               | stop / length limit / repetition / error
+  |                | preempt       |
+  |                v               v
+  |          +-----------+   +------------+
+  +----------| PREEMPTED |   | FINISHED_* |
+  reschedule +-----------+   +------------+
+
+```
+
+```python
+# NOTE(woosuk) on the scheduling algorithm:
+# There's no "decoding phase" nor "prefill phase" in the scheduler.
+# Each request just has the num_computed_tokens and
+# num_tokens_with_spec. num_tokens_with_spec =
+# len(prompt_token_ids) + len(output_token_ids) + len(spec_token_ids).
+# At each step, the scheduler tries to assign tokens to the requests
+# so that each request's num_computed_tokens can catch up its
+# num_tokens_with_spec. This is general enough to cover
+# chunked prefills, prefix caching, speculative decoding,
+# and the "jump decoding" optimization in the future.1
+
+def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput: # 这函数是真长啊, 他们不用拆函数的吗
+    # running
+    while req_index < len(self.running) and token_budget > 0:
+        request = self.running[req_index]
+        # ...
+        scheduled_running_reqs.append(request)
+        # ...
+
+    # waiting: 尚未准入, 检查依赖、预算和 KV 资源
+    while True:
+        # 检查 token_budget 预算和其他条件, 不满足就 break
+
+        request = request_queue.peek_request()
+
+        # 分配 KV blocks
+        # ...
+        if new_blocks is None: # 失败就结束本轮 batch
+            break
+        # ...
+
+        request_queue.pop_request()
+        self.running.append(request)
+        scheduled_new_reqs.append(request)
+        request.status = RequestStatus.RUNNING
+        # ...
+
+```
+
+- sglang
+
+sgalng 分几个队列:
+
+```text
+                   收到请求
+                      |
+                      | _add_request_to_queue()
+                      v
+            +-------------------+
+  +-------->|   waiting_queue   |
+  |         +-------------------+
+  |                   |
+  |                   | 开始 prefill
+  |                   v
+  |         +-----------------------+
+  |         | prefill_launched_reqs |
+  |         +-----------------------+
+  |                   |
+  |                   | prefill 后合并到 running_batch
+  |                   v
+  |         +-------------------+
+  |         |   running_reqs    |<----------+
+  |         |    持续 decode    |           |
+  |         +-------------------+           |
+  |                   |                     |
+  |                   | 每轮生成后检查      |
+  |                   v                     |
+  |            +-------------+              |
+  |            | 是否完成？  |              |
+  |            +-------------+              |
+  |              |         |                |
+  |             是         否               |
+  |              |         |                |
+  |              v         v                |
+  |    +----------------+  +-------------+  |
+  |    | 设置           |  | KV 空间是否 |  |
+  |    | finished_reason|  | 足够？      |  |
+  |    +----------------+  +-------------+  |
+  |              |           |       |      |
+  |              v          不足    足够    |
+  |    +----------------+    |       |      |
+  |    | 释放资源       |    |       +------+
+  |    | 移出所属集合   |    |       继续 decode
+  |    +----------------+    v
+  |              |     +-------------+
+  |              v     |   retract   |
+  |             结束   | 回退并释放  |
+  |                    | 相应资源    |
+  |                    +-------------+
+  |                          |
+  +--------------------------+
+          重新入队
+```
+
+```python
+def get_next_batch_to_run(
+        self, running_batch: ScheduleBatch, last_batch: Optional[ScheduleBatch] # prefill 完成的 sequence 会不断合入 running_batch 中
+    ) -> NextBatchPlan:
+    # 先尝试构造新的 prefill batch
+    new_batch = self.get_new_batch_prefill(running_batch).batch_to_run
+    # 调度 prefill 也是类似 vllm 的, 有 kv 能否分配、token_budget 等限制
+
+    if new_batch is not None:
+        # Run prefill first if possible
+        ret = new_batch
+    else:
+        # Run decode (skip for prefill-only batches)
+        if not running_batch.is_empty() and not running_batch.is_prefill_only:
+            decode_batch = self.update_running_batch(running_batch) # 判断这个 batch 最多到哪里时 kv cache 不超显存限制
+            ret = (
+                decode_batch
+                if decode_batch is not None and not decode_batch.is_empty()
+                else None
+            )
+        else:
+            ret = None
+```
+
 ### KV Cache
 
 ![decode](../pictures/261105B.gif)
@@ -431,28 +639,6 @@ class TreeNode:
         TreeNode.counter += 1
 ```
 
-### 调度
-
-#### batch
-
-- FFN: decode 时挨个计算 $x_iW$ 效率太低了 (重复加载大矩阵); 一个 batch 内的 ffn 可以改为 $\begin{bmatrix}x_1\\ x_2\\ x_3\\ x_4 \end{bmatrix}W$
-- 并行度: 单个 decode 计算可能喂不满全部 SM
-- kernel launch: 减少 cpu 和 gpu 交互开销
-
-#### PD 分离
+### model runner
 
 
-- vllm
-
-```python
-# NOTE(woosuk) on the scheduling algorithm:
-# There's no "decoding phase" nor "prefill phase" in the scheduler.
-# Each request just has the num_computed_tokens and
-# num_tokens_with_spec. num_tokens_with_spec =
-# len(prompt_token_ids) + len(output_token_ids) + len(spec_token_ids).
-# At each step, the scheduler tries to assign tokens to the requests
-# so that each request's num_computed_tokens can catch up its
-# num_tokens_with_spec. This is general enough to cover
-# chunked prefills, prefix caching, speculative decoding,
-# and the "jump decoding" optimization in the future.1
-```

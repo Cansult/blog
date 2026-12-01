@@ -17,6 +17,101 @@ You are a helpful agent.
 
 这个问题好像有点太哲学了
 
+> An agent is anything that can be viewed as perceiving its environment through sensors and acting upon that environment through actuators.
+
+> - Workflows are systems where LLMs and tools are orchestrated through predefined code paths.
+> - Agents, on the other hand, are systems where LLMs dynamically direct their own processes and tool usage, maintaining control over how they accomplish tasks.
+
+从产品来看 agent 就是给个 `/goal` 就能完成任务; 现在还需要和人多轮交互还是模型水平问题 (goal 不够明确算不算模型水平问题呢, 或许以后能足够强了不需要人传达任务了?)
+
+从实现来看就是个维护上下文的 `while (!done): context.append(curl chat/completion context);`; 模型、人、工具都可以改上下文, 直到最终有个特殊上下文表示任务完成了
+
+## 能力
+
+### 来源
+
+llm:
+- 预训练
+- SFT
+- RL
+
+harness:
+
+### tool call
+
+- llm: SFT
+- harness: 调用对应的 Grammar-constrained decoding
+    - 在选择 logits 的时候把非法的 token 概率先置零
+
+有几类:
+
+- control call
+- infomation
+- code exec: 
+    - Code as a meta-tool 代码确实很强大, 想要什么自己写
+- ...
+
+优化:
+
+- 并行工具调用
+
+mcp: 好像有点死了
+
+去年 mcp 火的时候还想过专门搞一个模型来选用哪个 mcp; 可惜那时候上下文太短了
+
+skill: 说明书
+
+- 尽可能结构化
+    - 其实人在读结构很烂的说明也可以做到拿到相关的部分扔掉不相关的部分; 需要一些对上下文的挑选和删除; 或者干脆起个子 Agnet 来干脏活; 现在大家是不是已经这样做了
+- 渐进式披露: 也是为了避免污染上下文
+- prompt skill 和 code skill
+
+### 记忆
+
+- 上下文
+- 外部文件
+    - 经历
+    - 事实
+    - 技能: induced skill
+        - 可以主动训练 skill induce 能力
+- 模型权重
+
+从内容来看: 
+
+- 事实:
+- 经验:
+- 情景: 可以提取事实和经验
+
+### 上下文管理
+
+- llm: 长上下文 SFT
+- harness: 压缩、记忆、子 Agent
+
+压缩: 
+
+- 尽量保留头尾 (更重要), 压缩中间
+- 压缩 tool call
+- 反复压缩可能的信息损失:
+    - 把文件路径、版本约束等精确信息结构化保存, 避免压缩
+    - 或许压缩过的可以判断下要不要再压缩?
+    - 保留原始数据随时可以查证
+- 基于后续能否继续进行任务评估压缩的效果 (上下文既是模型过去工作的路径, 又是要展示给后续工作的背景?)
+
+### 复杂工作
+
+- llm: 增加复杂任务的训练数据
+- harness: plan/拆解工具、子 Agnet
+
+复杂任务需要结构化执行
+
+和所谓的模型编排工作流是不是挺像的; 就是只执行一次
+
+
+| 环境操作 | 环境相关的后训练 | 提供操作环境的工具 |
+| 安全性 | RL | sandbox、护栏、权限管理、轨迹监控 | 
+
+{% note info %}
+
 ## 古典时代
 
 - Rational Agent: 最大化得分的期望
@@ -29,14 +124,7 @@ You are a helpful agent.
 - Deliberative/Reactive: 开不开 plan?
 - ReAct: 推理行动交替
 
-算了还是直接用
-
-> - Workflows are systems where LLMs and tools are orchestrated through predefined code paths.
-> - Agents, on the other hand, are systems where LLMs dynamically direct their own processes and tool usage, maintaining control over how they accomplish tasks.
-
-从产品来看 agent 就是给个 `/goal` 就能完成任务; 现在还需要和人多轮交互还是模型水平问题 (goal 不够明确算不算模型水平问题呢, 或许以后能足够强了不需要人传达任务了?)
-
-从实现来看就是个维护上下文的 `while (!done): context = curl chat/completion context;`; 模型、人、工具都可以改上下文, 直到最终有个特殊上下文表示任务完成了
+{% endnote %}
 
 # 常见实现
 

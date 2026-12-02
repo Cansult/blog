@@ -1,9 +1,10 @@
 ---
-title: 《Performance Analysis and Tuning on Modern CPUs》读书笔记 [WIP]
+title: '《Performance Analysis and Tuning on Modern CPUs》读书笔记 [WIP]'
 categories: 读书笔记
 tags:
   - 性能
 mathjax: true
+abbrlink: 15652
 date: 2025-10-10 19:16:15
 ---
 
@@ -23,13 +24,13 @@ date: 2025-10-10 19:16:15
 
 - load-store: ALU 只操作寄存器, 需要单独的命令把内存读到寄存器
     - arm
-    - r5
+    - risc-v
 - register-memory: ALU 可以直接以内存为操作数
     - x86
 
 ### 指令并行 (ILP)
 
-#### 流水线阶段:
+流水线阶段:
 
 - Fetched: 已取指
 - Decoded: 已译码
@@ -73,6 +74,8 @@ date: 2025-10-10 19:16:15
 - 真依赖: 
     - RAW
 
+{% note info %}
+
 Tomasulo:
 
 - 保留站: 一个数组, 保存已发射未完成指令的一些信息:
@@ -87,6 +90,8 @@ Tomasulo:
 - 寄存器状态表:  每个寄存器 `reg` 额外保存 `RegStat[reg].Qi`:
     - 为 0 时说明当前没有未完成的指令需要写寄存器 reg, reg 的当前值就是最新值
     - 否则说明保留站的第 `Q_i` 项是最后一个 (已发射、未写回的) 要写寄存器 reg 的指令
+
+流程:
 
 1. 如果保留站有空位, 按 issue queue 顺序发射指令; 否则 stall
 2. 进入保留站:
@@ -140,6 +145,7 @@ RS[r].Busy = No;
 - 发射时同时进入 rs 和 rob, rob 可以记录指令发射顺序
 - 写回阶段不写寄存器, 更新 ROB; 增加提交阶段, 顺序写入寄存器 / 内存
 
+{% endnote %}
 
 #### 超标量
 
@@ -175,7 +181,7 @@ SIMD
 
 顺序执行, 负责取指并翻译成微指令 $\mu \text{op}$
 
-(微指令可能也是很多人认为现在 csic 实际上是翻译成 risc 的原因?)
+(因此很多人认为现在 csic 实际上是先翻译成 risc 再执行)
 
 分支预测器决定顺序
 
@@ -372,7 +378,7 @@ intel mlc 能看内存延迟
 
 还有一些 True/False Sharing 导致的竞争问题, perf 能看
 
-口径上也有一些区别:
+口径上有一些区别:
 
 - Linux
     - 虚拟内存大小 VSZ: 所有可访问内存

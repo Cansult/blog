@@ -1,10 +1,11 @@
 ---
-title: SRE 入门 [WIP]
-date: 2026-08-24 19:30:21
+title: 'SRE 入门 [WIP]'
 categories: 学习笔记
 tags:
   - sre
 mathjax: true
+abbrlink: 22825
+date: 2026-08-24 19:30:21
 ---
 
 托托缺 sre 了, 看看能不能学一下

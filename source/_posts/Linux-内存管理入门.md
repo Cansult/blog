@@ -33,7 +33,7 @@ row buffer: bank 每次读取的时候会先激活一整个 row, 再取出需要
 
 x\_: x4 x8 x16... 每个 dram 芯片提供多少 bit
 
-**rank**: 内存控制器一次访问到的芯片组叫做一个 rank
+**rank**: 内存控制器一次访问到的芯片组叫做一个 rank; 多个 rank 可以在其他 rank 激活的时候提供数据, 掩盖延迟
 
 beat: 每个芯片提供的 bit $\times$ 这个 rank 的芯片数量, 即一个 rank 一次读取的 bit 数
 

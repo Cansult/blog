@@ -170,6 +170,7 @@ void session(boost::asio::io_service& io_service){
 - 用户态内核态切换
 - 内核调度器
 - 可能切换到其他进程的线程导致的 tlb miss
+- 分支预测失效
 - 可能被切到其他核
 
 # 分类

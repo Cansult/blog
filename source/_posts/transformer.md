@@ -380,11 +380,63 @@ Conventions:
 
 ## 常见实现
 
+```text
++-------------------------------------------------------------------------+
+| 1. Frontend (API Server / Input & Output Processor)                     |
+|                                                                         |
+|   HTTP Request (Text) ---> [ Tokenizer ] ---> Request (Token IDs)       |
+|   HTTP Stream  (Text) <--- [Detokenizer] <--- Stream Output             |
++----------------------------------|------------------------^-------------+
+                                   |                        |
+                    New Request    |                        | 2. Delta Token IDs
+                    (Token IDs +   |                        |    + Finish Reason
+                    SamplingParams)|                        |
+                                   v                        |
++-------------------------------------------------------------------------+
+| 2. Scheduler (Control Plane)                              |             |
+|                                                           |             |
+|   +-------------------+      +------------------------+   |             |
+|   | WAITING / RUNNING | <--> | KV Cache Block Manager |   |             |
+|   |   Request Queues  |      | (Logical -> Physical)  |   |             |
+|   +-------------------+      +------------------------+   |             |
+|        |         ^                        ^               |             |
+|        |         | Append token /         | Free blocks   |             |
+|        |         | Remove if EOS          | on EOS        |             |
+|        |         +------------+-----------+               |             |
+|        v                      |                           |             |
+|   Build Step Batch       [ Post-process / Update State ] -+             |
+|   (SchedulerOutput)                   ^                                 |
++--------|------------------------------|---------------------------------+
+         |                              |
+         | Logical Batch Metadata       |  Next Token IDs
+         | (Scheduled Tokens +          |  (SamplerOutput)
+         |  Block Tables + Sampling)    |
+         v                              |
++-------------------------------------------------------------------------+
+| 3. Model Runner (Data Plane / GPU)                                      |
+|                                                                         |
+|   [ Input Prep ] : CPU Batch ---> GPU Tensors + Attn Metadata           |
+|         |                                                               |
+|         v                                      +---------------------+  |
+|   [ Model.forward() ] : (Tokens, AttnMeta) <-->| Physical KV Cache   |  |
+|         |                                      | (GPU Memory Pool)   |  |
+|         v                                      +---------------------+  |
+|      Logits                                                             |
+|         |                                                               |
+|         v                                                               |
+|   [ Sampler ] : Logits ---> Next Token IDs                              |
++-------------------------------------------------------------------------+
+```
+
 ### 前端
+
+`http request <-> token`
 
 http server、tokenizer 好像没什么好说的
 
 ### 调度
+
+`token -> batch`
 
 #### PD 分离
 
@@ -591,7 +643,17 @@ def get_next_batch_to_run(
 
 其实类似一个 trie 边是固定长度 token , 用 hash 实现的 radix attn
 
-理论上贡献在于把显存当内存一样分页管理: 可能是出于性能考虑, `cudaMalloc` 并不会像内存一样只 (?) 分配虚拟内存, 等缺页时再 commit; 所以对于不知道多长的 token 序列, 分页可以避免碎片
+理论上贡献在于把显存当内存一样分页管理: 可能是出于性能考虑, `cudaMalloc` 并不会像内存 `malloc` 一样只分配虚拟内存 等缺页时再占用物理页 (先忽略 Arena), 而是直接关联所有物理页后才返回; 所以对于不知道多长的 token 序列, 分页可以避免碎片
+
+- 核多, 报的缺页异常也多, 处理消耗更大
+- 缺页需要和 CPU 通信, 由跑在 CPU 上的驱动来分配显存、修改页表
+- 历史原因
+
+> Much like CPUs, GPUs have multiple levels of TLBs (Translation Lookaside Buffer: a memory cache that stores recent virtual to physical memory address translations) to perform address translations. When Pascal and Volta GPUs access a page that is not resident in the local GPU memory the translation for this page generates a fault message and locks the TLBs for the corresponding SM (on Tesla P100 it locks a pair of SMs that share a single TLB). This means any outstanding translations can proceed but any new translations will be stalled until all faults are resolved. This is necessary to make sure the SM’s view of memory is consistent since during page fault processing the driver may modify the page table and add or revoke access to pages. The GPU can generate many faults concurrently and it’s possible to get multiple fault messages for the same page. The Unified Memory driver processes these faults, remove duplicates, updates mappings and transfers the data. This fault handling adds significant overhead to streaming performance of Unified Memory on current generation GPU architectures.
+
+[来源](https://developer.nvidia.com/blog/maximizing-unified-memory-performance-cuda/)
+
+不知道现在还有没有这种问题
 
 token 序列按固定长度分块; 每块做类似前缀哈希
 
@@ -641,4 +703,32 @@ class TreeNode:
 
 ### model runner
 
-TODO
+`batch -> logits, logits -> token`
+
+- 创建 model
+    - 控制万恶的精度
+- 调 `model()`
+- 管理 kv cache 的实际显存
+- 对 logits 采样
+
+sglang 和 vllm 似乎都差不多
+
+vllm 也已经支持 [flash attn](https://github.com/vllm-project/flash-attention) 了
+
+#### cuda graph
+
+融合操作, 减少 kernel launch 之类的额外开销
+
+在 decode 这种计算开销少, launch 开销占比大的阶段效果更好
+
+- 捕获: 跑一遍 forward, 拦截底层操作
+- 实例化: 一些校验之类的
+- 重放: cudaGraphLaunch
+
+本身是有额外消耗的, prefill 的 launch 消耗占比比较小, 没必要用
+
+需要:
+
+- 数据来源地址是固定的 (不固定得手动复制过去)
+- 数据形状是固定的
+- 期间不能有 cpu 操作

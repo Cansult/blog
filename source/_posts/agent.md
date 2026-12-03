@@ -147,7 +147,7 @@ skill: 说明书
 - 挖代码填空: 双向注意力限时回归?
 - 问题定位
 
-标准: 
+Loss: 
 
 - 代码结构比较
     - 代码文本
@@ -195,7 +195,7 @@ skill: 说明书
 
 #### compact
 
-- pruneContent: 直接删过长的 `tool_result` 内容, 只保留首位 
+- pruneContent: 直接删过长的 `tool_result` 内容, 只保留首尾
 - Autocompact: 到阈值后的自动 `/compact`; 近期的内容会原样保留, 避免拆散 `tool_call` 和 `tool_result`
 
 ### tool

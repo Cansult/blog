@@ -5,7 +5,7 @@ tags:
   - 性能
 mathjax: true
 abbrlink: 15652
-date: 2026-09-11 01:16:15
+date: 2026-02-11 01:16:15
 ---
 
 [Your computer is not a fast PDP-11](https://queue.acm.org/doi/10.1145/3212477.3212479)
